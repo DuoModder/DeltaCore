@@ -42,6 +42,10 @@ public class ExternalGameControllerManager: UIResponder
     
     public var automaticallyAssignsPlayerIndexes: Bool
     
+    /// While true, a hardware keyboard is not given a player slot.
+    /// The 2026 Steam Controller reports itself as a keyboard until its driver turns that mode off.
+    private var ignoresHardwareKeyboard = false
+    
     internal var keyboardController: KeyboardGameController? {
         let keyboardController = self.connectedControllers.lazy.compactMap { $0 as? KeyboardGameController }.first
         return keyboardController
@@ -112,12 +116,7 @@ public extension ExternalGameControllerManager
             self.add(externalController)
         }
         
-        if self.isKeyboardConnected
-        {
-            let keyboard = self.prefersModernKeyboardHandling ? GCKeyboard.coalesced : nil
-            let keyboardController = KeyboardGameController(keyboard: keyboard)
-            self.add(keyboardController)
-        }
+        self.addKeyboardControllerIfNeeded()
         
         NotificationCenter.default.addObserver(self, selector: #selector(ExternalGameControllerManager.mfiGameControllerDidConnect(_:)), name: .GCControllerDidConnect, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(ExternalGameControllerManager.mfiGameControllerDidDisconnect(_:)), name: .GCControllerDidDisconnect, object: nil)
@@ -203,6 +202,47 @@ public extension ExternalGameControllerManager
 }
 
 //MARK: - Managing Controllers -
+public extension ExternalGameControllerManager
+{
+    /// Adds a controller that did not come from `GCController` or the keyboard, and gives it a player index.
+    func register(_ controller: GameController)
+    {
+        guard !self.connectedControllers.contains(where: { $0.isEqual(controller) }) else { return }
+        
+        self.add(controller)
+    }
+    
+    /// Removes a controller previously passed to `register(_:)`.
+    func unregister(_ controller: GameController)
+    {
+        self.remove(controller)
+    }
+    
+    /// Drops the keyboard controller while a Steam Controller session is suppressing lizard-mode keys.
+    func setIgnoresHardwareKeyboard(_ ignores: Bool)
+    {
+        guard ignores != self.ignoresHardwareKeyboard else { return }
+        
+        self.ignoresHardwareKeyboard = ignores
+        
+        if ignores
+        {
+            guard let keyboardController = self.keyboardController else { return }
+            guard let index = self.connectedControllers.firstIndex(where: { $0.isEqual(keyboardController) }) else { return }
+            
+            // Drop the keyboard before announcing it, and close the player-index gap
+            // so a Steam pad registered next takes the first player index.
+            self.connectedControllers.remove(at: index)
+            self.compactPlayerIndexes()
+            NotificationCenter.default.post(name: .externalGameControllerDidDisconnect, object: keyboardController)
+        }
+        else
+        {
+            self.addKeyboardControllerIfNeeded()
+        }
+    }
+}
+
 private extension ExternalGameControllerManager
 {
     func add(_ controller: GameController)
@@ -225,6 +265,18 @@ private extension ExternalGameControllerManager
         self.connectedControllers.remove(at: index)
         
         NotificationCenter.default.post(name: .externalGameControllerDidDisconnect, object: controller)
+    }
+    
+    /// Rewrites player indexes to 0, 1, 2… in their current order.
+    func compactPlayerIndexes()
+    {
+        guard self.automaticallyAssignsPlayerIndexes else { return }
+        
+        let sorted = self.connectedControllers.sorted { ($0.playerIndex ?? Int.max) < ($1.playerIndex ?? Int.max) }
+        for (index, controller) in sorted.enumerated()
+        {
+            controller.playerIndex = index
+        }
     }
 }
 
@@ -272,11 +324,26 @@ private extension ExternalGameControllerManager
 {
     @objc func keyboardDidConnect(_ notification: Notification)
     {
+        self.addKeyboardControllerIfNeeded()
+    }
+    
+    func addKeyboardControllerIfNeeded()
+    {
         guard self.keyboardController == nil else { return }
+        guard !self.ignoresHardwareKeyboard else { return }
+        guard self.isKeyboardConnected else { return }
+        guard !self.coalescedKeyboardLooksLikeSteamController else { return }
         
         let keyboard = self.prefersModernKeyboardHandling ? GCKeyboard.coalesced : nil
         let keyboardController = KeyboardGameController(keyboard: keyboard)
         self.add(keyboardController)
+    }
+    
+    var coalescedKeyboardLooksLikeSteamController: Bool {
+        guard #available(iOS 14, *) else { return false }
+        
+        let name = GCKeyboard.coalesced?.vendorName?.lowercased() ?? ""
+        return name.contains("steam") || name.contains("valve")
     }
     
     @objc func keyboardDidDisconnect(_ notification: Notification)
